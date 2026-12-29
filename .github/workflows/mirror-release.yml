@@ -1,0 +1,119 @@
+# Mirror Release to Supabase Storage (xanadu)
+#
+# Required repository secrets in github.com/librarianistxyz/xanadu:
+#   SUPABASE_URL               (e.g. https://<project-ref>.supabase.co)
+#   SUPABASE_SERVICE_ROLE_KEY  (Project Settings -> API -> service_role secret)
+
+name: Mirror Release to Supabase Storage
+
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to mirror (leave blank for latest)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    if: ${{ github.event_name != 'release' || !github.event.release.draft }}
+    runs-on: ubuntu-latest
+    env:
+      APP_SLUG: xanadu
+      BUCKET: releases
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+    steps:
+      - name: Download release assets (.apk)
+        id: dl
+        run: |
+          mkdir -p mirror
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Mirroring release: $TAG"
+          gh release download "$TAG" \
+            --repo "${{ github.repository }}" \
+            --dir mirror \
+            --pattern "*.apk" || true
+          ls -lh mirror
+
+      - name: Rename to permanent download URL and merge latest.json
+        run: |
+          TAG="${{ steps.dl.outputs.tag }}"
+          META_JSON="$(gh release view "$TAG" --repo "${{ github.repository }}" --json tagName,publishedAt,body)"
+          echo "$META_JSON" > /tmp/release_meta.json
+          curl -fsSL "${SUPABASE_URL%/}/storage/v1/object/public/${BUCKET}/latest.json" -o /tmp/existing_latest.json || echo '{"apps":{}}' > /tmp/existing_latest.json
+          python3 - <<'PY'
+          import json, os, pathlib, shutil
+          from datetime import datetime, timezone
+
+          slug = os.environ["APP_SLUG"]
+          meta = json.loads(pathlib.Path("/tmp/release_meta.json").read_text())
+          tag = meta.get("tagName") or os.environ.get("TAG", "")
+          body = (meta.get("body") or "").strip()
+          published = meta.get("publishedAt") or datetime.now(timezone.utc).isoformat()
+
+          try:
+              manifest = json.loads(pathlib.Path("/tmp/existing_latest.json").read_text())
+              if not isinstance(manifest, dict) or not isinstance(manifest.get("apps"), dict):
+                  manifest = {"apps": {}}
+          except Exception:
+              manifest = {"apps": {}}
+
+          mirror = pathlib.Path("mirror")
+          entry = {
+              "version": tag,
+              "releaseDate": published[:10],
+              "changelog": body[:600],
+              "sizes": {}
+          }
+
+          def human_size(n):
+              if n < 1024: return f"{n} B"
+              if n < 1024 * 1024: return f"{n / 1024:.1f} KB"
+              return f"{n / (1024 * 1024):.1f} MB"
+
+          matches = sorted(mirror.glob("*.apk"))
+          if matches:
+              dest = mirror / f"{slug}.apk"
+              if matches[0] != dest:
+                  shutil.copy2(matches[0], dest)
+              entry["apk"] = f"/downloads/{slug}.apk"
+              entry["sizes"]["apk"] = human_size(dest.stat().st_size)
+
+          manifest["apps"][slug] = entry
+          (mirror / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload mirrored files to Supabase Storage
+        run: |
+          BASE="${SUPABASE_URL%/}/storage/v1/object/${BUCKET}"
+          upload_file() {
+            local file="$1"
+            local name="$2"
+            local ct="$3"
+            curl -fsSL -X POST "${BASE}/${name}" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+              -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+              -H "Content-Type: ${ct}" \
+              -H "x-upsert: true" \
+              --data-binary "@${file}"
+            echo "Uploaded ${name}"
+          }
+
+          upload_file "mirror/latest.json" "latest.json" "application/json; charset=utf-8"
+          FILE="mirror/${APP_SLUG}.apk"
+          if [ -f "$FILE" ]; then
+            upload_file "$FILE" "${APP_SLUG}.apk" "application/vnd.android.package-archive"
+          fi
