@@ -50,9 +50,9 @@ jobs:
       - name: Rename to permanent download URL and merge latest.json
         run: |
           TAG="${{ steps.dl.outputs.tag }}"
-          META_JSON="$(gh release view "$TAG" --repo "${{ github.repository }}" --json tagName,publishedAt,body)"
+          META_JSON="$(gh release view "$TAG" --repo "${{ github.repository }}" --json tagName,publishedAt,body,assets)"
           echo "$META_JSON" > /tmp/release_meta.json
-          curl -fsSL "${SUPABASE_URL%/}/storage/v1/object/public/${BUCKET}/latest.json" -o /tmp/existing_latest.json || echo '{"apps":{}}' > /tmp/existing_latest.json
+          curl -fsSL "${SUPABASE_URL%/}/storage/v1/object/public/${BUCKET}/latest.json?t=$(date +%s)" -o /tmp/existing_latest.json || echo '{"apps":{}}' > /tmp/existing_latest.json
           python3 - <<'PY'
           import json, os, pathlib, shutil
           from datetime import datetime, timezone
@@ -62,6 +62,7 @@ jobs:
           tag = meta.get("tagName") or os.environ.get("TAG", "")
           body = (meta.get("body") or "").strip()
           published = meta.get("publishedAt") or datetime.now(timezone.utc).isoformat()
+          assets = meta.get("assets") or []
 
           try:
               manifest = json.loads(pathlib.Path("/tmp/existing_latest.json").read_text())
@@ -71,9 +72,11 @@ jobs:
               manifest = {"apps": {}}
 
           mirror = pathlib.Path("mirror")
+          now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           entry = {
               "version": tag,
               "releaseDate": published[:10],
+              "updatedAt": now_iso,
               "changelog": body[:600],
               "sizes": {}
           }
@@ -83,11 +86,21 @@ jobs:
               if n < 1024 * 1024: return f"{n / 1024:.1f} KB"
               return f"{n / (1024 * 1024):.1f} MB"
 
-          matches = sorted(mirror.glob("*.apk"))
-          if matches:
+          def pick_newest(ext):
+              ext_assets = [a for a in assets if str(a.get("name", "")).lower().endswith(f".{ext}")]
+              ext_assets.sort(key=lambda a: str(a.get("updatedAt", "")), reverse=True)
+              for a in ext_assets:
+                  candidate = mirror / a["name"]
+                  if candidate.exists():
+                      return candidate
+              matches = sorted(mirror.glob(f"*.{ext}"), key=lambda p: p.stat().st_mtime, reverse=True)
+              return matches[0] if matches else None
+
+          picked = pick_newest("apk")
+          if picked:
               dest = mirror / f"{slug}.apk"
-              if matches[0] != dest:
-                  shutil.copy2(matches[0], dest)
+              if picked != dest:
+                  shutil.copy2(picked, dest)
               entry["apk"] = f"/downloads/{slug}.apk"
               entry["sizes"]["apk"] = human_size(dest.stat().st_size)
 
@@ -107,6 +120,7 @@ jobs:
               -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
               -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
               -H "Content-Type: ${ct}" \
+              -H "cache-control: max-age=0" \
               -H "x-upsert: true" \
               --data-binary "@${file}"
             echo "Uploaded ${name}"
