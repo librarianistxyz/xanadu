@@ -8,7 +8,9 @@ name: Mirror Release to Supabase Storage
 
 on:
   release:
-    types: [published, edited, released]
+    types: [published, edited, released, prereleased]
+  schedule:
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -31,14 +33,49 @@ jobs:
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
     steps:
+      - name: Check if release or asset changed
+        id: check
+        run: |
+          TAG="${{ github.event.release.tag_name || github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName || true)"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          META_JSON="$(gh release view "$TAG" --repo "${{ github.repository }}" --json tagName,publishedAt,body,assets)"
+          echo "$META_JSON" > /tmp/release_meta.json
+          curl -fsSL "${SUPABASE_URL%/}/storage/v1/object/public/${BUCKET}/latest.json?t=$(date +%s)" -o /tmp/existing_latest.json || echo '{"apps":{}}' > /tmp/existing_latest.json
+          SHOULD_RUN="$(python3 - <<'PY'
+          import json, os, pathlib
+          slug = os.environ["APP_SLUG"]
+          event_name = "${{ github.event_name }}"
+          meta = json.loads(pathlib.Path("/tmp/release_meta.json").read_text())
+          tag = meta.get("tagName") or ""
+          assets = [a for a in (meta.get("assets") or []) if str(a.get("name", "")).lower().endswith(".apk")]
+          assets.sort(key=lambda a: str(a.get("updatedAt", "")), reverse=True)
+          newest_asset_ts = str(assets[0].get("updatedAt", "")) if assets else ""
+          try:
+              manifest = json.loads(pathlib.Path("/tmp/existing_latest.json").read_text())
+              cur = (manifest.get("apps") or {}).get(slug) or {}
+          except Exception:
+              cur = {}
+          if event_name == "schedule" and cur.get("version") == tag and cur.get("assetUpdatedAt") == newest_asset_ts:
+              print("false")
+          else:
+              print("true")
+          PY
+          )"
+          echo "should_run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+
       - name: Download release assets (.apk)
+        if: steps.check.outputs.should_run == 'true'
         id: dl
         run: |
           mkdir -p mirror
-          TAG="${{ github.event.release.tag_name || github.event.inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)"
-          fi
+          TAG="${{ steps.check.outputs.tag }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Mirroring release: $TAG"
           gh release download "$TAG" \
@@ -48,11 +85,9 @@ jobs:
           ls -lh mirror
 
       - name: Rename to permanent download URL and merge latest.json
+        if: steps.check.outputs.should_run == 'true'
         run: |
           TAG="${{ steps.dl.outputs.tag }}"
-          META_JSON="$(gh release view "$TAG" --repo "${{ github.repository }}" --json tagName,publishedAt,body,assets)"
-          echo "$META_JSON" > /tmp/release_meta.json
-          curl -fsSL "${SUPABASE_URL%/}/storage/v1/object/public/${BUCKET}/latest.json?t=$(date +%s)" -o /tmp/existing_latest.json || echo '{"apps":{}}' > /tmp/existing_latest.json
           python3 - <<'PY'
           import json, os, pathlib, shutil
           from datetime import datetime, timezone
@@ -73,10 +108,15 @@ jobs:
 
           mirror = pathlib.Path("mirror")
           now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          ext_assets = [a for a in assets if str(a.get("name", "")).lower().endswith(".apk")]
+          ext_assets.sort(key=lambda a: str(a.get("updatedAt", "")), reverse=True)
+          newest_asset_ts = str(ext_assets[0].get("updatedAt", "")) if ext_assets else ""
+
           entry = {
               "version": tag,
               "releaseDate": published[:10],
               "updatedAt": now_iso,
+              "assetUpdatedAt": newest_asset_ts,
               "changelog": body[:600],
               "sizes": {}
           }
@@ -87,8 +127,6 @@ jobs:
               return f"{n / (1024 * 1024):.1f} MB"
 
           def pick_newest(ext):
-              ext_assets = [a for a in assets if str(a.get("name", "")).lower().endswith(f".{ext}")]
-              ext_assets.sort(key=lambda a: str(a.get("updatedAt", "")), reverse=True)
               for a in ext_assets:
                   candidate = mirror / a["name"]
                   if candidate.exists():
@@ -110,6 +148,7 @@ jobs:
           PY
 
       - name: Upload mirrored files to Supabase Storage
+        if: steps.check.outputs.should_run == 'true'
         run: |
           BASE="${SUPABASE_URL%/}/storage/v1/object/${BUCKET}"
           upload_file() {
